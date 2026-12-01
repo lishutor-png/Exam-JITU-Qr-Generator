@@ -3,6 +3,7 @@ package com.example.data.repository
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -25,7 +26,12 @@ class QrExportRepository(
   companion object {
     private const val GALLERY_FOLDER = "Exam Jitu QR"
     private const val SHARED_CACHE_DIR = "shared_qr"
+    private const val HISTORY_QR_DIR = "history_qr"
   }
+
+  private fun historyQrDir(): File = File(context.filesDir, HISTORY_QR_DIR).apply { mkdirs() }
+
+  private fun historyQrFile(fileName: String): File = File(historyQrDir(), File(fileName).name)
 
   suspend fun buildNextFileName(
     subject: String = "",
@@ -53,6 +59,127 @@ class QrExportRepository(
         .replace(Regex("[^A-Za-z0-9\\-_]+"), "-")
         .trim('-', '_')
     return if (cleaned.length > maxLen) cleaned.take(maxLen).trimEnd('-', '_') else cleaned
+  }
+
+  suspend fun saveLocalHistoryQrPng(bitmap: Bitmap, fileName: String): Result<File> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val outFile = historyQrFile(fileName)
+        FileOutputStream(outFile).use { out ->
+          if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+            throw IllegalStateException("Gagal menyimpan salinan QR untuk riwayat.")
+          }
+          out.flush()
+        }
+        outFile
+      }
+    }
+
+  suspend fun hasLocalHistoryQr(fileName: String): Boolean =
+    withContext(Dispatchers.IO) {
+      val file = historyQrFile(fileName)
+      file.exists() && file.length() > 0L
+    }
+
+  suspend fun loadLocalHistoryBitmap(
+    fileName: String,
+    imageUriString: String?,
+    maxTargetDim: Int = 512,
+  ): Bitmap? =
+    withContext(Dispatchers.IO) {
+      val localFile = historyQrFile(fileName)
+      if (localFile.exists() && localFile.length() > 0L) {
+        return@withContext decodeSampledFile(localFile, maxTargetDim)
+      }
+      if (!imageUriString.isNullOrBlank()) {
+        return@withContext decodeSampledUri(Uri.parse(imageUriString), maxTargetDim)
+      }
+      null
+    }
+
+  suspend fun loadFullHistoryBitmap(fileName: String, imageUriString: String?): Bitmap? =
+    withContext(Dispatchers.IO) {
+      val localFile = historyQrFile(fileName)
+      if (localFile.exists() && localFile.length() > 0L) {
+        return@withContext BitmapFactory.decodeFile(localFile.absolutePath)
+      }
+      if (!imageUriString.isNullOrBlank()) {
+        return@withContext try {
+          context.contentResolver.openInputStream(Uri.parse(imageUriString))?.use { stream ->
+            BitmapFactory.decodeStream(stream)
+          }
+        } catch (_: Exception) {
+          null
+        }
+      }
+      null
+    }
+
+  suspend fun createShareableUriFromHistory(
+    fileName: String,
+    imageUriString: String?,
+  ): Result<Uri> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val localFile = historyQrFile(fileName)
+        if (localFile.exists() && localFile.length() > 0L) {
+          val shareDir = File(context.cacheDir, SHARED_CACHE_DIR).apply { mkdirs() }
+          shareDir.listFiles()?.forEach { oldFile ->
+            if (oldFile.name != localFile.name) {
+              oldFile.delete()
+            }
+          }
+          val outFile = File(shareDir, localFile.name)
+          localFile.copyTo(outFile, overwrite = true)
+          FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+        } else if (!imageUriString.isNullOrBlank() && isUriAccessible(imageUriString)) {
+          Uri.parse(imageUriString)
+        } else {
+          throw IllegalStateException("File gambar QR tidak lagi tersedia.")
+        }
+      }
+    }
+
+  suspend fun deleteLocalHistoryQr(fileName: String) {
+    withContext(Dispatchers.IO) {
+      val file = historyQrFile(fileName)
+      if (file.exists()) {
+        file.delete()
+      }
+    }
+  }
+
+  suspend fun clearAllLocalHistoryQrs() {
+    withContext(Dispatchers.IO) {
+      historyQrDir().listFiles()?.forEach { it.delete() }
+    }
+  }
+
+  private fun decodeSampledFile(file: File, maxTargetDim: Int): Bitmap? {
+    return try {
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeFile(file.absolutePath, bounds)
+      val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+      val sample = if (maxDim > maxTargetDim) maxOf(1, maxDim / maxTargetDim) else 1
+      val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+      BitmapFactory.decodeFile(file.absolutePath, opts)
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun decodeSampledUri(uri: Uri, maxTargetDim: Int): Bitmap? {
+    return try {
+      val resolver = context.contentResolver
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+      val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+      val sample = if (maxDim > maxTargetDim) maxOf(1, maxDim / maxTargetDim) else 1
+      val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+      resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    } catch (_: Exception) {
+      null
+    }
   }
 
   suspend fun saveQrPngToGallery(bitmap: Bitmap, fileName: String): Result<Uri> =

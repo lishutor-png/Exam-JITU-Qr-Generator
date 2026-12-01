@@ -160,6 +160,7 @@ fun SnipExamNavGraph(viewModel: SnipExamViewModel = viewModel()) {
         onNavigateBack = { navController.popBackStack() },
         onOpenPreview = viewModel::openHistoryImagePreview,
         onClosePreview = viewModel::closeHistoryImagePreview,
+        onDownloadItem = viewModel::downloadHistoryItemToGallery,
         onShareItem = viewModel::shareHistoryImage,
         onRequestDeleteItem = viewModel::requestDeleteHistoryItem,
         onDismissDeleteItem = viewModel::dismissDeleteHistoryItem,

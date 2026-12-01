@@ -127,6 +127,8 @@ data class ScanQrUiState(
 data class HistoryItemUi(
   val entity: QrHistoryEntity,
   val isFileAvailable: Boolean,
+  val isGallerySaved: Boolean = false,
+  val thumbnailBitmap: Bitmap? = null,
 )
 
 data class HistoryUiState(
@@ -135,6 +137,8 @@ data class HistoryUiState(
   val showClearAllDialog: Boolean = false,
   val previewBitmap: Bitmap? = null,
   val previewTitle: String? = null,
+  val previewEntity: QrHistoryEntity? = null,
+  val busyItemId: Long? = null,
   val shareUriEvent: Uri? = null,
   val snackbarMessage: String? = null,
 )
@@ -170,6 +174,8 @@ class SnipExamViewModel(application: Application) : AndroidViewModel(application
   private val _historyState = MutableStateFlow(HistoryUiState())
   val historyState: StateFlow<HistoryUiState> = _historyState.asStateFlow()
 
+  private val historyRefreshTrigger = MutableStateFlow(0)
+
   // Volatile session fields; never logged or written in plaintext to History UI.
   private var activePayload: String? = null
   private var activeHistoryId: Long? = null
@@ -197,13 +203,32 @@ class SnipExamViewModel(application: Application) : AndroidViewModel(application
     }
 
     viewModelScope.launch {
-      combine(historyRepository.allHistory, _historyState) { entities, currentUi ->
-        entities to currentUi
-      }.collect { (entities, _) ->
+      combine(historyRepository.allHistory, historyRefreshTrigger) { entities, _ ->
+        entities
+      }.collect { entities ->
         val mapped =
-          entities.map { entity ->
-            val available = exportRepository.isUriAccessible(entity.imageUri)
-            HistoryItemUi(entity = entity, isFileAvailable = available)
+          withContext(Dispatchers.IO) {
+            entities.map { entity ->
+              val hasLocal = exportRepository.hasLocalHistoryQr(entity.fileName)
+              val galleryAccessible = exportRepository.isUriAccessible(entity.imageUri)
+              val available = hasLocal || galleryAccessible
+              val thumb =
+                if (available) {
+                  exportRepository.loadLocalHistoryBitmap(
+                    fileName = entity.fileName,
+                    imageUriString = entity.imageUri,
+                    maxTargetDim = 320,
+                  )
+                } else {
+                  null
+                }
+              HistoryItemUi(
+                entity = entity,
+                isFileAvailable = available,
+                isGallerySaved = galleryAccessible,
+                thumbnailBitmap = thumb,
+              )
+            }
           }
         _historyState.update { it.copy(items = mapped) }
       }
@@ -307,6 +332,28 @@ class SnipExamViewModel(application: Application) : AndroidViewModel(application
         val now = System.currentTimeMillis()
         val draftName = exportRepository.buildNextFileName(subjRes.value, classRes.value, now)
         val formatLabel = if (isS1) "S1 (ECDH • ${S1KeyProvider.KEY_ID})" else "Standar (|EG|)"
+        val targetResolutionPx = _resultState.value.selectedResolutionPx
+
+        // Persist rendered printable QR PNG in app-internal storage so History always displays
+        // the QR thumbnail and allows Download/Share later without storing plaintext secrets.
+        if (renderResult.verified) {
+          val printableForHistory =
+            withContext(Dispatchers.Default) {
+              QrCodeEngine.generateAndVerifyPrintableQr(
+                payload = finalPayload,
+                qrSizePx = targetResolutionPx,
+                logoBitmap = savedLogo,
+                useLogo = wantLogo,
+                subject = subjRes.value,
+                className = classRes.value,
+                dateLabel = formatDateLabel(now),
+              )
+            }
+          if (printableForHistory.verified) {
+            exportRepository.saveLocalHistoryQrPng(printableForHistory.bitmap, draftName)
+          }
+          printableForHistory.bitmap.recycle()
+        }
 
         // Store SHA-256 hash -> Keystore-encrypted (subject, className, examUrl, exitCode)
         val payloadHash = Snx1CryptoEngine.sha256Hex(finalPayload)
@@ -340,12 +387,13 @@ class SnipExamViewModel(application: Application) : AndroidViewModel(application
               subject = subjRes.value,
               className = classRes.value,
               platformLabel = "${urlRes.platform.label} • $formatLabel",
-              saveStatus = "Dibuat (Belum disimpan)",
+              saveStatus = "Dibuat (Siap Unduh)",
               imageUri = null,
-              resolutionPx = _resultState.value.selectedResolutionPx,
+              resolutionPx = targetResolutionPx,
               usedLogo = renderResult.withLogo && renderResult.verified,
             )
           )
+        historyRefreshTrigger.value += 1
 
         activePayload = finalPayload
         activeHistoryId = historyId
@@ -402,6 +450,41 @@ class SnipExamViewModel(application: Application) : AndroidViewModel(application
             useLogo = wantLogo,
           )
         }
+
+      val currentResult = _resultState.value
+      if (renderResult.verified) {
+        val fileName = activeFileName
+        val historyId = activeHistoryId
+        if (fileName != null) {
+          val printableForHistory =
+            withContext(Dispatchers.Default) {
+              QrCodeEngine.generateAndVerifyPrintableQr(
+                payload = payload,
+                qrSizePx = currentResult.selectedResolutionPx,
+                logoBitmap = savedLogo,
+                useLogo = wantLogo,
+                subject = currentResult.subject,
+                className = currentResult.className,
+                dateLabel = formatDateLabel(currentResult.createdAtMillis),
+              )
+            }
+          if (printableForHistory.verified) {
+            exportRepository.saveLocalHistoryQrPng(printableForHistory.bitmap, fileName)
+            if (historyId != null) {
+              historyRepository.updateEntry(
+                id = historyId,
+                fileName = fileName,
+                saveStatus = "Dibuat (Siap Unduh)",
+                imageUri = null,
+                resolutionPx = currentResult.selectedResolutionPx,
+                usedLogo = renderResult.withLogo,
+              )
+            }
+            historyRefreshTrigger.value += 1
+          }
+          printableForHistory.bitmap.recycle()
+        }
+      }
 
       _resultState.update {
         it.copy(
@@ -862,47 +945,108 @@ class SnipExamViewModel(application: Application) : AndroidViewModel(application
   // --- HISTORY ACTIONS ---
 
   fun openHistoryImagePreview(entity: QrHistoryEntity) {
-    val uriStr = entity.imageUri ?: return
     viewModelScope.launch {
       val bitmap =
-        withContext(Dispatchers.IO) {
-          try {
-            val uri = Uri.parse(uriStr)
-            getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
-              val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
-              BitmapFactory.decodeStream(stream, null, opts)
-            }
-          } catch (_: Exception) {
-            null
-          }
-        }
+        exportRepository.loadLocalHistoryBitmap(
+          fileName = entity.fileName,
+          imageUriString = entity.imageUri,
+          maxTargetDim = 1024,
+        )
       if (bitmap != null) {
+        val displayTitle =
+          listOf(entity.subject, entity.className)
+            .filter { it.isNotBlank() }
+            .joinToString(" • ")
+            .ifBlank { entity.fileName }
         _historyState.update {
-          it.copy(previewBitmap = bitmap, previewTitle = entity.fileName)
+          it.copy(
+            previewBitmap = bitmap,
+            previewTitle = displayTitle,
+            previewEntity = entity,
+          )
         }
       } else {
         _historyState.update {
-          it.copy(snackbarMessage = "File gambar tidak lagi ditemukan di galeri.")
+          it.copy(snackbarMessage = "File gambar QR tidak lagi ditemukan.")
         }
       }
     }
   }
 
   fun closeHistoryImagePreview() {
-    _historyState.update { it.copy(previewBitmap = null, previewTitle = null) }
+    _historyState.update {
+      it.copy(previewBitmap = null, previewTitle = null, previewEntity = null)
+    }
+  }
+
+  fun downloadHistoryItemToGallery(entity: QrHistoryEntity) {
+    if (_historyState.value.busyItemId != null) return
+    _historyState.update { it.copy(busyItemId = entity.id) }
+
+    viewModelScope.launch {
+      val bitmap = exportRepository.loadFullHistoryBitmap(entity.fileName, entity.imageUri)
+      if (bitmap == null) {
+        _historyState.update {
+          it.copy(
+            busyItemId = null,
+            snackbarMessage = "Gambar QR tidak ditemukan untuk diunduh.",
+          )
+        }
+        return@launch
+      }
+
+      val saveResult = exportRepository.saveQrPngToGallery(bitmap, entity.fileName)
+      bitmap.recycle()
+
+      saveResult
+        .onSuccess { uri ->
+          historyRepository.updateEntry(
+            id = entity.id,
+            fileName = entity.fileName,
+            saveStatus = "Tersimpan di Galeri",
+            imageUri = uri.toString(),
+            resolutionPx = entity.resolutionPx,
+            usedLogo = entity.usedLogo,
+          )
+          historyRefreshTrigger.value += 1
+          _historyState.update {
+            it.copy(
+              busyItemId = null,
+              snackbarMessage =
+                "QR berhasil disimpan ke Pictures/Exam Jitu QR (${entity.fileName})",
+            )
+          }
+        }
+        .onFailure { error ->
+          _historyState.update {
+            it.copy(
+              busyItemId = null,
+              snackbarMessage =
+                "Gagal menyimpan QR: ${error.localizedMessage ?: "Terjadi kesalahan"}",
+            )
+          }
+        }
+    }
   }
 
   fun shareHistoryImage(entity: QrHistoryEntity) {
-    val uriStr = entity.imageUri ?: return
+    if (_historyState.value.busyItemId != null) return
+    _historyState.update { it.copy(busyItemId = entity.id) }
+
     viewModelScope.launch {
-      val accessible = exportRepository.isUriAccessible(uriStr)
-      if (accessible) {
-        _historyState.update { it.copy(shareUriEvent = Uri.parse(uriStr)) }
-      } else {
-        _historyState.update {
-          it.copy(snackbarMessage = "File gambar tidak lagi tersedia di galeri.")
+      exportRepository
+        .createShareableUriFromHistory(entity.fileName, entity.imageUri)
+        .onSuccess { uri ->
+          _historyState.update { it.copy(busyItemId = null, shareUriEvent = uri) }
         }
-      }
+        .onFailure {
+          _historyState.update {
+            it.copy(
+              busyItemId = null,
+              snackbarMessage = "File gambar QR tidak lagi tersedia untuk dibagikan.",
+            )
+          }
+        }
     }
   }
 
@@ -921,6 +1065,7 @@ class SnipExamViewModel(application: Application) : AndroidViewModel(application
   fun confirmDeleteHistoryItem() {
     val target = _historyState.value.pendingDeleteItem ?: return
     viewModelScope.launch {
+      exportRepository.deleteLocalHistoryQr(target.fileName)
       historyRepository.deleteById(target.id)
       _historyState.update {
         it.copy(pendingDeleteItem = null, snackbarMessage = "Riwayat dihapus.")
@@ -938,6 +1083,7 @@ class SnipExamViewModel(application: Application) : AndroidViewModel(application
 
   fun confirmClearAllHistory() {
     viewModelScope.launch {
+      exportRepository.clearAllLocalHistoryQrs()
       historyRepository.clearAll()
       _historyState.update {
         it.copy(showClearAllDialog = false, snackbarMessage = "Semua riwayat telah dibersihkan.")

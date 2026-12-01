@@ -164,34 +164,16 @@ fun HomeScreen(
             HorizontalDivider(color = SoftGrayBorder)
             Spacer(modifier = Modifier.height(10.dp))
 
-            Row(
+            Text(
+              text = stringResource(R.string.app_institution),
+              style = MaterialTheme.typography.labelMedium,
+              color = ExamRedDeep,
+              fontWeight = FontWeight.Bold,
+              letterSpacing = 0.5.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
               modifier = Modifier.fillMaxWidth(),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-              Text(
-                text = stringResource(R.string.app_institution),
-                style = MaterialTheme.typography.labelMedium,
-                color = ExamRedDeep,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-              )
-              Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = ExamRedContainer,
-              ) {
-                Text(
-                  text = "JI•1  TU•7",
-                  style = MaterialTheme.typography.labelSmall,
-                  color = ExamRedDeep,
-                  fontWeight = FontWeight.Bold,
-                  modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                )
-              }
-            }
+            )
           }
         }
 
