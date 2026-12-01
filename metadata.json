@@ -1,0 +1,8 @@
+{
+  "name": "Exam Jitu QR Generator",
+  "description": "Aplikasi pendamping guru SMK 17 Agustus 1945 Semarang untuk membuat QR Code ujian Exam Jitu, menyimpan logo, memindai QR, dan melihat kode keluar ujian secara lokal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

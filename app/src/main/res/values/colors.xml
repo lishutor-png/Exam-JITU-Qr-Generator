@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="exam_jitu_red">#FFC62828</color>
+    <color name="exam_jitu_red_dark">#FF991B1B</color>
+    <color name="exam_jitu_blue">#FF1D4ED8</color>
+    <color name="exam_jitu_blue_container">#FFDBEAFE</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>
